@@ -66,7 +66,7 @@ const app = new Elysia()
     };
   });
 
-app.listen(3000);
+app.listen(3000, app.decorator.gracefulShutdown.assertAttached);
 
 console.log('request drain example listening on http://localhost:3000');
 console.log('1) In terminal A: curl http://localhost:3000/slow/5000');

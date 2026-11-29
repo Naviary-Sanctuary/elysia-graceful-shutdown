@@ -1,4 +1,6 @@
-/** Catchable OS signal used to initiate shutdown. */
+import type { AnyElysia } from 'elysia';
+
+/** OS signal name. The plugin rejects unavailable and uncatchable signals at runtime. */
 export type Signal = NodeJS.Signals;
 
 /** `completed` means the plugin flow ended; inspect `outcome` for success. */
@@ -8,29 +10,34 @@ export type GracefulShutdownReason = 'signal' | 'manual';
 
 export type GracefulShutdownOutcome = 'completed' | 'timed_out' | 'failed';
 
-export type GracefulShutdownContext = {
-  signal?: Signal;
-  state: GracefulShutdownState;
-  reason: GracefulShutdownReason;
+export interface GracefulShutdownStatus {
+  readonly state: GracefulShutdownState;
+  readonly reason?: GracefulShutdownReason;
+  readonly signal?: Signal;
   /** Unix timestamp in milliseconds. */
-  startedAt: number;
+  readonly startedAt?: number;
   /** Bun's pending HTTP request count, including streaming responses. */
-  activeRequestCount: number;
-  /** Aborted on deadline or failure. Hooks should stop their own work cooperatively. */
-  abortSignal: AbortSignal;
+  readonly activeRequestCount: number;
   /** The result so far. A failure or timeout in finally can still change it. */
-  outcome?: GracefulShutdownOutcome;
-};
+  readonly outcome?: GracefulShutdownOutcome;
+}
+
+export interface GracefulShutdownContext extends GracefulShutdownStatus {
+  readonly reason: GracefulShutdownReason;
+  readonly startedAt: number;
+  /** Aborted on deadline or failure. Hooks should stop their own work cooperatively. */
+  readonly abortSignal: AbortSignal;
+}
 
 export type GracefulShutdownErrorContext = {
-  phase: 'shutdown' | 'stop' | 'timeout' | 'finally';
-  error: unknown;
-  signal?: Signal;
+  readonly phase: 'shutdown' | 'stop' | 'timeout' | 'finally';
+  readonly error: unknown;
+  readonly signal?: Signal;
 };
 
 export type GracefulShutdownOptions = {
   /** @default ['SIGTERM', 'SIGINT'] */
-  signals?: Signal[];
+  signals?: readonly Signal[];
   /**
    * Milliseconds to wait for Bun connections and running Elysia handlers after preShutdown.
    * Expiry cancels shutdown, force-closes connections, and skips onShutdown.
@@ -52,3 +59,26 @@ export type GracefulShutdownOptions = {
   /** Runs once. Async work is only awaited while the overall deadline remains. */
   finally?: (context: GracefulShutdownContext) => void | Promise<void>;
 };
+
+/** The effective configuration, including defaults applied when the plugin was created. */
+export interface GracefulShutdownResolvedOptions extends Readonly<GracefulShutdownOptions> {
+  readonly signals: readonly Signal[];
+  readonly timeout: number;
+  readonly drainTimeout: number;
+}
+
+export interface GracefulShutdownStore extends GracefulShutdownStatus {
+  /** Track a Promise until it settles. Returns the original input, including synchronous values. */
+  readonly trackHandler: <T>(result: T) => T;
+  /** Snapshot the current phase. Throws before shutdown begins. */
+  readonly toContext: () => GracefulShutdownContext;
+}
+
+/** The shutdown API exposed on the Elysia app and its request contexts. */
+export interface GracefulShutdownController {
+  readonly options: GracefulShutdownResolvedOptions;
+  readonly store: GracefulShutdownStore;
+  /** Pass as the listen callback to verify that this server ran the plugin's start hook. */
+  readonly assertAttached: (server: NonNullable<AnyElysia['server']>) => void;
+  readonly runShutdown: (reason?: GracefulShutdownReason, signal?: Signal) => Promise<void>;
+}

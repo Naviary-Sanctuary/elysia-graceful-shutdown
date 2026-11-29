@@ -69,7 +69,7 @@ const app = new Elysia()
     };
   });
 
-app.listen(3000);
+app.listen(3000, app.decorator.gracefulShutdown.assertAttached);
 
 console.log('request timeout example listening on http://localhost:3000');
 console.log('timeout is set to 6000ms');

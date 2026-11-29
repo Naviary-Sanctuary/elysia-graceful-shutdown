@@ -120,6 +120,10 @@ describe('gracefulShutdown configuration', () => {
     let stops = 0;
     const listen = { hostname: '127.0.0.1', port: 0 };
     const app = new Elysia()
+      .onStop(() => {
+        stops++;
+        if (stops === 1) expect(() => originalListen(listen)).toThrow('already listening');
+      })
       .use(gracefulShutdown({ signals: ['SIGUSR2'] }))
       .get(
         '/stream',
@@ -131,23 +135,22 @@ describe('gracefulShutdown configuration', () => {
               },
             }),
           ),
-      )
-      .onStop(() => {
-        stops++;
-      })
-      .listen(listen);
+      );
+    const { listen: originalListen, stop: originalStop } = app;
+    app.listen(listen);
     try {
       const response = await fetch(new URL('/stream', app.server!.url));
       const body = response.text().catch(() => 'closed');
-      const stopping = app.stop(false);
+      const stopping = originalStop(false);
       expect(() => app.listen(listen)).toThrow('already listening');
       await app.stop(true);
       await stopping;
       expect(await body).toBe('closed');
       expect(stops).toBe(1);
+      expect(app.server).toBeNull();
       expect(app.decorator.gracefulShutdown.store.state).toBe('idle');
       expect(process.listenerCount('SIGUSR2')).toBe(originalListeners);
-      app.listen(listen);
+      originalListen(listen);
       expect(process.listenerCount('SIGUSR2')).toBe(originalListeners + 1);
       await app.decorator.gracefulShutdown.runShutdown();
       expect(stops).toBe(2);
@@ -176,7 +179,7 @@ describe('gracefulShutdown configuration', () => {
       .onStop(() => {
         stops++;
       });
-    const originalListen = app.listen;
+    const { listen: originalListen, stop: originalStop } = app;
     app.listen(listen);
     const first = app.server!;
     try {
@@ -185,7 +188,7 @@ describe('gracefulShutdown configuration', () => {
         () => 'closed',
       );
       await started.promise;
-      const direct = app.stop(false);
+      const direct = originalStop(false);
       process.emit('SIGUSR2');
       expect(() => originalListen(listen)).toThrow('cannot be restarted');
       expect(app.server).toBe(first);
@@ -202,6 +205,22 @@ describe('gracefulShutdown configuration', () => {
     } finally {
       finish.resolve();
       if (app.server) await app.stop(true);
+    }
+  });
+
+  test('leaves the Bun lifecycle for other Elysia apps independent', async () => {
+    const listen = { hostname: '127.0.0.1', port: 0 };
+    const managed = new Elysia().use(gracefulShutdown({ signals: [] })).listen(listen);
+    const independent = new Elysia().get('/', 'independent');
+    try {
+      await managed.decorator.gracefulShutdown.runShutdown();
+      independent.listen(listen);
+      expect(await (await fetch(independent.server!.url)).text()).toBe('independent');
+      await independent.stop();
+      expect(independent.server).toBeNull();
+    } finally {
+      if (managed.server) await managed.stop(true);
+      if (independent.server) await independent.stop(true);
     }
   });
 

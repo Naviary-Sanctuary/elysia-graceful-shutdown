@@ -1,4 +1,5 @@
 import { constants } from 'node:os';
+import { isPromise } from 'node:util/types';
 import type { AnyElysia } from 'elysia';
 import type {
   GracefulShutdownContext,
@@ -6,6 +7,7 @@ import type {
   GracefulShutdownOptions,
   GracefulShutdownOutcome,
   GracefulShutdownReason,
+  GracefulShutdownResolvedOptions,
   GracefulShutdownState,
   Signal,
 } from '../types/index.js';
@@ -16,10 +18,10 @@ export class GracefulShutdownLifecycle {
   signal?: Signal;
   startedAt?: number;
   outcome?: GracefulShutdownOutcome;
-  readonly options: GracefulShutdownOptions;
+  readonly options: GracefulShutdownResolvedOptions;
   private readonly timeout: number;
   private readonly drainTimeout: number;
-  private readonly signals: Signal[];
+  private readonly signals: readonly Signal[];
   private readonly controller = new AbortController();
   private readonly interrupted = Promise.withResolvers<void>();
   private pendingHandlers = 0;
@@ -27,8 +29,7 @@ export class GracefulShutdownLifecycle {
   private readonly signalHandlers = new Map<Signal, () => void>();
   private app?: Pick<AnyElysia, 'server' | 'stop'>;
   private server?: NonNullable<AnyElysia['server']>;
-  private appStopped = false;
-  private stopping?: ReturnType<AnyElysia['stop']>;
+  private stopping?: Promise<void>;
   private shutdownPromise?: Promise<void>;
   private deadlineAt = Infinity;
 
@@ -48,42 +49,45 @@ export class GracefulShutdownLifecycle {
       throw new Error('gracefulShutdown: drainTimeout must be less than or equal to timeout');
     }
 
-    this.signals = [...new Set<Signal>(options.signals ?? ['SIGTERM', 'SIGINT'])];
+    this.signals = Object.freeze([...new Set<Signal>(options.signals ?? ['SIGTERM', 'SIGINT'])]);
     this.signals.forEach((signal) => {
       if (!Object.hasOwn(constants.signals, signal) || signal === 'SIGKILL' || signal === 'SIGSTOP') {
         throw new Error(`gracefulShutdown: unsupported shutdown signal ${signal}`);
       }
     });
-    this.options = { ...options, signals: this.signals, timeout: this.timeout, drainTimeout: this.drainTimeout };
+    this.options = Object.freeze({
+      ...options,
+      signals: this.signals,
+      timeout: this.timeout,
+      drainTimeout: this.drainTimeout,
+    });
   }
 
   get activeRequestCount() {
     return this.server?.pendingRequests ?? 0;
   }
 
-  /** Include a handler or producer's completion in the server drain. */
-  trackHandler<T>(result: Promise<T>): Promise<T>;
-  trackHandler<T>(result: T): T;
-  trackHandler<T>(result: T | Promise<T>): T | Promise<T> {
-    if (!(result instanceof Promise)) return result;
-    this.pendingHandlers++;
-    return result.finally(() => {
-      if (--this.pendingHandlers === 0) this.handlersDrained?.();
-    });
-  }
-
-  attach(app: Pick<AnyElysia, 'server' | 'stop'> & Partial<Pick<AnyElysia, 'listen'>>) {
-    if (this.app === app && (this.server || this.stopping) && app.server !== this.server) {
-      // A caller can hold the original listen method from before this plugin started.
-      const duplicate = app.server;
-      app.server = this.appStopped ? null : (this.server ?? null);
-      void duplicate?.stop(true).catch((error: unknown) => this.report('stop', error));
+  assertAttached(server: NonNullable<AnyElysia['server']>): void {
+    if (!this.server || this.server !== server || this.app?.server !== server) {
       throw new Error(
-        this.state === 'idle'
-          ? 'gracefulShutdown: the app is already listening'
-          : 'gracefulShutdown: a managed shutdown cannot be restarted',
+        'gracefulShutdown: install the plugin on the listening app with .use(), outside group() and guard() callbacks',
       );
     }
+  }
+
+  /** Include a handler or producer's completion in the server drain. */
+  trackHandler<T>(result: T): T {
+    if (!isPromise(result)) return result;
+    this.pendingHandlers++;
+    void result
+      .finally(() => {
+        if (--this.pendingHandlers === 0) this.handlersDrained?.();
+      })
+      .catch(() => {});
+    return result;
+  }
+
+  attach(app: Pick<AnyElysia, 'server' | 'stop'> & Partial<Pick<AnyElysia, '~adapter'>>) {
     if ((this.app && this.app !== app) || this.state !== 'idle') {
       // Elysia opens the listener before invoking onStart.
       void app.stop(true).catch((error: unknown) => this.report('stop', error));
@@ -94,37 +98,37 @@ export class GracefulShutdownLifecycle {
       );
     }
     if (this.app === app && this.server === app.server) return;
-    if (!this.app && app.listen) {
-      const listen = app.listen;
-      app.listen = (options, callback) => {
-        if (this.state !== 'idle') throw new Error('gracefulShutdown: a managed shutdown cannot be restarted');
-        if (app.server || this.stopping) throw new Error('gracefulShutdown: the app is already listening');
-        return listen.call(app, options, callback);
+    const adapter = app['~adapter'];
+    if (!this.app && adapter) {
+      // Even pre-bound listen/stop methods dispatch through the current instance's adapter.
+      // Give this app its own lifecycle methods; the Bun adapter is shared by other apps.
+      app['~adapter'] = {
+        ...adapter,
+        listen: (owner) => {
+          if (this.state !== 'idle') throw new Error('gracefulShutdown: a managed shutdown cannot be restarted');
+          if (owner.server || this.stopping) throw new Error('gracefulShutdown: the app is already listening');
+          return adapter.listen(owner);
+        },
+        stop: (owner, force) => {
+          if (this.stopping) {
+            if (!force || !owner.server) return this.stopping;
+            // Escalate the native stop without invoking Elysia's onStop callbacks twice.
+            return Promise.all([this.stopping, owner.server.stop(true)]).then(() => {});
+          }
+          const stopped = adapter.stop?.(owner, force);
+          if (!stopped) return Promise.resolve();
+          this.stopping = stopped.finally(() => {
+            if (this.state === 'idle' || owner.server) this.stopping = undefined;
+            // Elysia skips later onStop callbacks when an earlier callback throws.
+            if (!owner.server && this.state === 'idle') this.detach(owner);
+          });
+          return this.stopping;
+        },
       };
     }
     this.detach();
     this.app = app;
-    const server = app.server ?? undefined;
-    this.server = server;
-    this.appStopped = false;
-    const stop = app.stop;
-    const coordinatedStop: typeof stop = (force) => {
-      if (this.stopping) {
-        if (!force) return this.stopping;
-        // Escalate the native stop without dispatching Elysia's onStop callbacks twice.
-        return Promise.all([this.stopping, server?.stop(true)]).then(([stoppedApp]) => stoppedApp);
-      }
-      this.stopping = stop.call(app, force).finally(() => {
-        if (this.state === 'idle' || app.server) this.stopping = undefined;
-        if (app.server) return;
-        this.appStopped = true;
-        if (app.stop === coordinatedStop) app.stop = stop;
-        // Elysia skips later onStop callbacks when an earlier callback throws.
-        if (this.state === 'idle') this.detach(app);
-      });
-      return this.stopping;
-    };
-    app.stop = coordinatedStop;
+    this.server = app.server ?? undefined;
     this.signals.forEach((signal) => {
       const handler = () => {
         if (!app.server) {
@@ -148,7 +152,11 @@ export class GracefulShutdownLifecycle {
   run(reason: GracefulShutdownReason = 'manual', signal?: Signal): Promise<void> {
     if (this.shutdownPromise) return this.shutdownPromise;
     if (!this.app?.server || !this.server) {
-      return Promise.reject(new Error('gracefulShutdown: call app.listen() before runShutdown()'));
+      return Promise.reject(
+        new Error(
+          'gracefulShutdown: call app.listen() before runShutdown() and install the plugin on the listening app with .use(), outside group() and guard() callbacks',
+        ),
+      );
     }
 
     this.state = 'shutting_down';

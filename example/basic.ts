@@ -32,7 +32,7 @@ const app = new Elysia()
     };
   });
 
-app.listen(3000);
+app.listen(3000, app.decorator.gracefulShutdown.assertAttached);
 
 console.log('server listening on http://localhost:3000');
 console.log('try GET /connect/demo and then press Ctrl+C');

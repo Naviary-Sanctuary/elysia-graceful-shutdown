@@ -6,7 +6,7 @@ Thank you for contributing to `elysia-graceful-shutdown`.
 
 This repository provides graceful shutdown for Elysia applications using the Bun adapter. Keep changes focused on HTTP request draining, shutdown lifecycle hooks, and server termination.
 
-Bun 1.4.0 is the minimum supported runtime because it allows `server.stop(true)` to close active connections after graceful `server.stop(false)` has started. CI tests both Bun 1.4.0 and the latest stable release. Elysia is a peer dependency so the app and plugin share one installation. The development dependency pins the lowest supported Elysia version, 1.4.29.
+Bun 1.4.0 is the minimum supported runtime because it allows `server.stop(true)` to close active connections after graceful `server.stop(false)` has started. CI runs the full suite on the minimum and latest stable Bun with both Elysia 1.4.29 and its latest compatible release. Each combination installs the packed plugin into a consumer project, emits declarations for an exported app, and serves an HTTP request before shutdown.
 
 ## Local checks
 

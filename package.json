@@ -1,6 +1,6 @@
 {
   "name": "elysia-graceful-shutdown",
-  "version": "0.2.0",
+  "version": "1.0.0-rc.1",
   "description": "Graceful shutdown for Elysia on Bun with request draining, cleanup hooks, and bounded timeouts.",
   "author": "naviary-sanctuary",
   "homepage": "https://github.com/Naviary-Sanctuary/elysia-graceful-shutdown#readme",

@@ -12,6 +12,7 @@ jobs:
     strategy:
       matrix:
         bun: ['1.4.0', 'latest']
+        elysia: ['minimum', 'latest-compatible']
 
     steps:
       - name: Check out repository
@@ -24,6 +25,16 @@ jobs:
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
+
+      - name: Pack the plugin with its pinned development dependencies
+        run: bun pm pack --filename "$RUNNER_TEMP/elysia-graceful-shutdown.tgz"
+
+      - name: Install the latest compatible Elysia
+        if: matrix.elysia == 'latest-compatible'
+        run: |
+          elysia_range=$(bun -p 'require("./package.json").peerDependencies.elysia')
+          elysia_version=$(bun info "elysia@$elysia_range" version)
+          bun add --dev --exact "elysia@$elysia_version"
 
       - name: Run lint
         run: bun run lint
@@ -40,24 +51,11 @@ jobs:
       - name: Install and test the packed plugin
         run: |
           archive="$RUNNER_TEMP/elysia-graceful-shutdown.tgz"
-          bun pm pack --filename "$archive"
-          declarations=$(bun -p 'require("./package.json").exports["."].types')
-          tar -xOf "$archive" "package/${declarations#./}" > /dev/null
-          elysia_range=$(bun -p 'require("./package.json").peerDependencies.elysia')
-
+          elysia_version=$(bun -p 'require("elysia/package.json").version')
           cd "$(mktemp -d)"
           echo '{"private":true,"type":"module"}' > package.json
-          bun add "$archive" "elysia@$elysia_range"
-          cat > consumer.ts <<'TS'
-          import { Elysia } from 'elysia';
-          import { gracefulShutdown } from 'elysia-graceful-shutdown';
-
-          const app = new Elysia().use(gracefulShutdown({ signals: [] })).get('/', 'ready')
-            .listen({ hostname: '127.0.0.1', port: 0 });
-          if (await (await fetch(app.server!.url)).text() !== 'ready') throw new Error('Unexpected HTTP response');
-          const { runShutdown, store } = app.decorator.gracefulShutdown;
-          await runShutdown();
-          if (store.outcome !== 'completed' || app.server) throw new Error('Server did not shut down cleanly');
-          TS
-          "$GITHUB_WORKSPACE/node_modules/.bin/tsc" --noEmit --strict --skipLibCheck --module preserve --target esnext consumer.ts
+          bun add "$archive" "elysia@$elysia_version"
+          cp "$GITHUB_WORKSPACE"/.github/fixtures/consumer/*.ts .
+          "$GITHUB_WORKSPACE/node_modules/.bin/tsc" --declaration --emitDeclarationOnly --outDir dist \
+            --strict --skipLibCheck --module nodenext --target esnext consumer.ts public-types.ts
           bun consumer.ts

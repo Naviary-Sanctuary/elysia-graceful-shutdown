@@ -13,8 +13,12 @@ See the [Bun 1.4 server shutdown changes](https://bun.com/blog/bun-v1.4#server-s
 
 ## Installation
 
+To install the 1.0 release candidate from this checkout, run
+`bun install --frozen-lockfile` and `bun pm pack` in the plugin repository.
+Then install the resulting archive in the consuming application.
+
 ```bash
-bun add 'elysia@^1.4.29' elysia-graceful-shutdown
+bun add 'elysia@^1.4.29' /path/to/elysia-graceful-shutdown-1.0.0-rc.1.tgz
 ```
 
 The plugin uses your app's installation of Elysia. In npm workspaces, align
@@ -49,8 +53,24 @@ const app = new Elysia()
       },
     }),
   )
-  .get('/', () => 'hello')
-  .listen(3000);
+  .get('/', () => 'hello');
+
+app.listen(3000, app.decorator.gracefulShutdown.assertAttached);
+```
+
+Install the plugin on the application that calls `.listen()`, either directly
+or through a plugin composed with the root's `.use()`. Register grouped and
+guarded routes on that application. Elysia scopes `.group()` and `.guard()`
+callbacks to routes and drops their server start and stop hooks.
+Pass `assertAttached` as the listen callback to verify the server's
+registration at startup, before reporting readiness. It throws synchronously
+if that server did not run the plugin's start hook. Elysia opens the listener
+before this callback. If your application catches the startup error and keeps
+running, call `await app.stop(true)` to close that listener.
+
+```typescript
+const app = new Elysia().use(gracefulShutdown()).group('/api', (api) => api.get('/health', () => 'ok'));
+app.listen(3000, app.decorator.gracefulShutdown.assertAttached);
 ```
 
 Create a fresh plugin for each server. If you use Elysia dispatch wrappers
@@ -64,10 +84,12 @@ await app.modules;
 app.listen(3000);
 ```
 
-Place resource cleanup in `onShutdown`. Track work that continues after a
-handler returns, such as asynchronous `onAfterResponse` hooks or queued jobs.
-Register that work before returning the response and await it in `onShutdown`
-before closing its database or other shared resources.
+Place resource cleanup in `onShutdown`. For work that outlives an HTTP
+response, register its completion Promise with `store.trackHandler()` before
+returning the response. The plugin waits for it during draining. Calling
+`trackHandler(job)` returns the same Promise, including its result or rejection.
+The application owns the job's error handling. For a library object with a
+`.then()` method, pass `Promise.resolve(job)` to register a native Promise.
 For an async generator or a `ReadableStream` producer that uses shared
 resources, a client disconnect can release the socket while the producer is
 still awaiting I/O. Register a completion promise before sending the first
@@ -114,6 +136,17 @@ This count does not include open WebSocket connections. Draining waits for
 Bun's `server.stop(false)`, which also waits for WebSockets and connections
 that have sent an incomplete request. Close WebSockets in `preShutdown` so
 they do not hold draining open until `drainTimeout` or the overall deadline.
+
+For Elysia `.ws()` routes, draining also waits for the completion of
+`open`, `message`, `drain`, and `close` callbacks after the peer disconnects.
+With `aot: false`, register WebSocket routes directly on the listening app.
+On Elysia 1.4.29 and 1.4.32, WebSocket handshakes for routes composed through
+`.group()`, `.guard()`, or a child plugin failed in the dynamic dispatcher
+even in a standalone Elysia app. The default AOT dispatcher handles these routes.
+Register work started by `ping`, `pong`, or asynchronous WebSocket error
+handlers with `store.trackHandler()` if it must finish before cleanup.
+When using a custom Bun WebSocket handler, register its asynchronous work
+explicitly as well.
 
 A client can disconnect while its Elysia handler is still running. Draining
 also waits for that handler even when `activeRequestCount` is already zero.
@@ -250,6 +283,17 @@ bun example/request-timeout.ts
 Run one example at a time; each listens on port 3000. The examples print
 commands and expected outcomes. Inspect the terminal logs during shutdown,
 since the HTTP listener is already closed.
+
+## Migrating from 0.2.x
+
+- Install the plugin at the application level. Grouped, guarded, and mounted
+  HTTP routes can share the root application's shutdown controller.
+- The public controller exposes `options`, `store`, `assertAttached()`, and `runShutdown()`.
+  Options are fixed at creation. The store exposes live read-only status,
+  `toContext()`, and `trackHandler()`. Use `runShutdown()` to initiate shutdown.
+- TypeScript apps that export `typeof app` can emit declaration files. The
+  controller and store types are exported as `GracefulShutdownController`
+  and `GracefulShutdownStore` from the package root.
 
 ## Migrating from 0.1.x
 

@@ -1,8 +1,50 @@
 import { describe, expect, test } from 'bun:test';
+import { runInNewContext } from 'node:vm';
 import { Elysia, type AnyElysia } from 'elysia';
 import { GracefulShutdownLifecycle } from '../../src/core/index.js';
 
 describe('GracefulShutdownLifecycle', () => {
+  test('preserves synchronous results and observes a rejected promise without creating another rejection', async () => {
+    const lifecycle = new GracefulShutdownLifecycle({ signals: [] });
+    const response = new Response('ok');
+    expect(lifecycle.trackHandler(response)).toBe(response);
+    expect(lifecycle.trackHandler(null)).toBeNull();
+    const producer = Promise.withResolvers<void>();
+    const failure = new Error('producer failed');
+    expect(lifecycle.trackHandler(producer.promise)).toBe(producer.promise);
+    const handled = producer.promise.catch((error: unknown) => error);
+    producer.reject(failure);
+    expect(await handled).toBe(failure);
+    // Give Bun a turn to detect an unhandled rejection from the tracking observer.
+    await Bun.sleep(0);
+  });
+
+  test('drains a promise created in another JavaScript realm', async () => {
+    const producer = runInNewContext('Promise.withResolvers()') as PromiseWithResolvers<void>;
+    const events: string[] = [];
+    const lifecycle = new GracefulShutdownLifecycle({
+      signals: [],
+      onShutdown: () => {
+        events.push('cleanup');
+      },
+    });
+    lifecycle.attach({
+      server: { pendingRequests: 0, stop: async () => undefined } as NonNullable<AnyElysia['server']>,
+      stop: async () => new Elysia(),
+    });
+    expect(producer.promise).not.toBeInstanceOf(Promise);
+    expect(lifecycle.trackHandler(producer.promise)).toBe(producer.promise);
+    const running = lifecycle.run();
+    try {
+      await Bun.sleep(0);
+      expect(events).toEqual([]);
+    } finally {
+      producer.resolve();
+      await running;
+    }
+    expect(events).toEqual(['cleanup']);
+  });
+
   test('shares one promise, waits for native drain, and preserves lifecycle order', async () => {
     const events: string[] = [];
     const drain = Promise.withResolvers<void>();

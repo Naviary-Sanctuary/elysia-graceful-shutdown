@@ -42,7 +42,7 @@ body:
       placeholder: |
         bun: 1.4.0
         elysia: 1.4.29
-        elysia-graceful-shutdown: 0.2.0
+        elysia-graceful-shutdown: 1.0.0
         os: Linux
         shutdown options: { timeout: 30000 }
     validations:

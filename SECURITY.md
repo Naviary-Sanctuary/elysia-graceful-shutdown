@@ -6,7 +6,7 @@ Security fixes are applied to the latest development line first.
 
 | Version                   | Supported |
 | ------------------------- | --------- |
-| `1.0.0-rc.1`              | Yes       |
+| `1.0.x`                   | Yes       |
 | `0.x`                     | Yes       |
 | Earlier pre-release lines | No        |
 

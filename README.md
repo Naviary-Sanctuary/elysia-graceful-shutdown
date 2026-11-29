@@ -13,12 +13,8 @@ See the [Bun 1.4 server shutdown changes](https://bun.com/blog/bun-v1.4#server-s
 
 ## Installation
 
-To install the 1.0 release candidate from this checkout, run
-`bun install --frozen-lockfile` and `bun pm pack` in the plugin repository.
-Then install the resulting archive in the consuming application.
-
 ```bash
-bun add 'elysia@^1.4.29' /path/to/elysia-graceful-shutdown-1.0.0-rc.1.tgz
+bun add 'elysia@^1.4.29' elysia-graceful-shutdown
 ```
 
 The plugin uses your app's installation of Elysia. In npm workspaces, align

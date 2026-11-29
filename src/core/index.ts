@@ -1,2 +1,1 @@
-export { shutdown } from './shutdown';
-export { GracefulShutdownStore } from './store';
+export { GracefulShutdownLifecycle } from './shutdown.js';

@@ -38,12 +38,12 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Include Node version, Bun version if relevant, TypeScript version, module system, and decorator configuration.
+      description: Include the Bun, Elysia, and plugin versions, operating system, and shutdown options.
       placeholder: |
-        node: 22.x
-        bun: 1.3.x
-        typescript: 5.9.x
-        module: esm
-        decorators: standard stage 3
+        bun: 1.4.0
+        elysia: 1.4.29
+        elysia-graceful-shutdown: 0.2.0
+        os: Linux
+        shutdown options: { timeout: 30000 }
     validations:
       required: true

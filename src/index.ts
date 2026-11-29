@@ -1,8 +1,10 @@
-export { gracefulShutdown } from './plugin';
+export { gracefulShutdown } from './plugin.js';
 export type {
   Signal,
   GracefulShutdownContext,
+  GracefulShutdownErrorContext,
   GracefulShutdownOptions,
+  GracefulShutdownOutcome,
   GracefulShutdownReason,
   GracefulShutdownState,
-} from './types';
+} from './types/index.js';

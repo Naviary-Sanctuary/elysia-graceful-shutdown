@@ -1,497 +1,262 @@
 import { describe, expect, test } from 'bun:test';
 import { Elysia } from 'elysia';
-import { gracefulShutdown } from '../src/plugin';
+import { gracefulShutdown } from '../src/index.js';
 
-function getHook<T>(hook: T | undefined, name: string): T {
-  if (!hook) throw new Error(`Missing hook: ${name}`);
+describe('gracefulShutdown configuration', () => {
+  test.each([-1, NaN, Infinity, 1.5, 2_147_483_648])('rejects invalid timeout %s', (value) => {
+    expect(() => gracefulShutdown({ timeout: value })).toThrow('timeouts must be integers');
+    expect(() => gracefulShutdown({ drainTimeout: value })).toThrow('timeouts must be integers');
+  });
 
-  return hook;
-}
+  test('validates the drain budget against the effective deadline', () => {
+    expect(() => gracefulShutdown({ drainTimeout: 31_000 })).toThrow('drainTimeout must be less than');
+    expect(() => gracefulShutdown({ timeout: 10, drainTimeout: 11 })).toThrow('drainTimeout must be less than');
+    const plugin = gracefulShutdown({ timeout: 10 });
+    expect(plugin.decorator.gracefulShutdown.options.drainTimeout).toBe(10);
+    expect(() => gracefulShutdown({ timeout: 0, drainTimeout: 0 })).not.toThrow();
+  });
 
-describe('gracefulShutdown', () => {
-  describe('options validation', () => {
-    test('throws when drainTimeout is greater than timeout', () => {
-      expect(() => {
+  test('rejects uncatchable signals and deduplicates listeners', () => {
+    expect(() => gracefulShutdown({ signals: ['SIGKILL'] })).toThrow('unsupported shutdown signal');
+    expect(() => gracefulShutdown({ signals: ['SIGSTOP'] })).toThrow('unsupported shutdown signal');
+    const plugin = gracefulShutdown({ signals: ['SIGTERM', 'SIGTERM'] });
+    expect(plugin.decorator.gracefulShutdown.options.signals).toEqual(['SIGTERM']);
+  });
+
+  test('does not install request hooks or count compiled static responses', () => {
+    const plugin = gracefulShutdown({ signals: [] });
+    new Elysia().use(plugin).get('/health', 'ok');
+    expect(plugin.event.request ?? []).toHaveLength(0);
+    expect(plugin.event.afterResponse ?? []).toHaveLength(0);
+    expect(plugin.decorator.gracefulShutdown.store.activeRequestCount).toBe(0);
+  });
+
+  test('rejects manual shutdown before listen without consuming the lifecycle', async () => {
+    const plugin = gracefulShutdown({ signals: [] });
+    await expect(plugin.decorator.gracefulShutdown.runShutdown()).rejects.toThrow('call app.listen()');
+    expect(plugin.decorator.gracefulShutdown.store.state).toBe('idle');
+  });
+
+  test('closes a second server that tries to use the same plugin and preserves the first server', async () => {
+    const originalListeners = process.listenerCount('SIGUSR2');
+    const plugin = gracefulShutdown({ signals: ['SIGUSR2'] });
+    const listen = { hostname: '127.0.0.1', port: 0 };
+    const first = new Elysia()
+      .use(plugin)
+      .get('/', () => 'first')
+      .listen(listen);
+    let rejectedUrl: URL;
+    const secondStopped = Promise.withResolvers<void>();
+    const second = new Elysia()
+      .onStart(({ server }) => {
+        rejectedUrl = server!.url;
+      })
+      .use(plugin)
+      .onStop(() => secondStopped.resolve())
+      .get('/', () => 'second');
+
+    try {
+      expect(() => second.listen(listen)).toThrow('create a separate plugin for each server');
+      await expect(fetch(rejectedUrl!)).rejects.toBeInstanceOf(Error);
+      await secondStopped.promise;
+      expect(second.server).toBeNull();
+      expect(await (await fetch(first.server!.url)).text()).toBe('first');
+      expect(process.listenerCount('SIGUSR2')).toBe(originalListeners + 1);
+      process.emit('SIGUSR2');
+      await plugin.decorator.gracefulShutdown.runShutdown();
+      expect(plugin.decorator.gracefulShutdown.store.reason).toBe('signal');
+      expect(process.listenerCount('SIGUSR2')).toBe(originalListeners);
+    } finally {
+      if (second.server) await second.stop(true);
+      if (first.server) await first.stop(true);
+    }
+  });
+
+  test('releases the port if a completed lifecycle is asked to listen again', async () => {
+    let url: URL;
+    const listen = { hostname: '127.0.0.1', port: 0 };
+    const app = new Elysia()
+      .onStart(({ server }) => {
+        url = server!.url;
+      })
+      .use(gracefulShutdown({ signals: [] }))
+      .listen(listen);
+
+    try {
+      await app.decorator.gracefulShutdown.runShutdown();
+      expect(() => app.listen(listen)).toThrow('cannot be restarted');
+      await expect(fetch(url!)).rejects.toBeInstanceOf(Error);
+    } finally {
+      if (app.server) await app.stop(true);
+    }
+  });
+
+  test('keeps the original server and its signal listener when the same app listens twice', async () => {
+    const originalListeners = process.listenerCount('SIGUSR2');
+    const listen = { hostname: '127.0.0.1', port: 0 };
+    const app = new Elysia().use(gracefulShutdown({ signals: ['SIGUSR2'] })).get('/', 'first');
+    const originalListen = app.listen;
+    app.listen(listen);
+    const first = app.server!;
+    try {
+      expect(() => app.listen(listen)).toThrow('already listening');
+      expect(() => originalListen(listen)).toThrow('already listening');
+      expect(app.server).toBe(first);
+      expect(await (await fetch(first.url)).text()).toBe('first');
+      expect(process.listenerCount('SIGUSR2')).toBe(originalListeners + 1);
+      process.emit('SIGUSR2');
+      await app.decorator.gracefulShutdown.runShutdown();
+      expect(app.decorator.gracefulShutdown.store.reason).toBe('signal');
+      expect(app.server).toBeNull();
+      expect(process.listenerCount('SIGUSR2')).toBe(originalListeners);
+    } finally {
+      await first.stop(true);
+      if (app.server) await app.stop(true);
+    }
+  });
+
+  test('escalates a direct stop, releases listeners, and can listen again when it is finished', async () => {
+    const originalListeners = process.listenerCount('SIGUSR2');
+    let stops = 0;
+    const listen = { hostname: '127.0.0.1', port: 0 };
+    const app = new Elysia()
+      .use(gracefulShutdown({ signals: ['SIGUSR2'] }))
+      .get(
+        '/stream',
+        () =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new Uint8Array([1]));
+              },
+            }),
+          ),
+      )
+      .onStop(() => {
+        stops++;
+      })
+      .listen(listen);
+    try {
+      const response = await fetch(new URL('/stream', app.server!.url));
+      const body = response.text().catch(() => 'closed');
+      const stopping = app.stop(false);
+      expect(() => app.listen(listen)).toThrow('already listening');
+      await app.stop(true);
+      await stopping;
+      expect(await body).toBe('closed');
+      expect(stops).toBe(1);
+      expect(app.decorator.gracefulShutdown.store.state).toBe('idle');
+      expect(process.listenerCount('SIGUSR2')).toBe(originalListeners);
+      app.listen(listen);
+      expect(process.listenerCount('SIGUSR2')).toBe(originalListeners + 1);
+      await app.decorator.gracefulShutdown.runShutdown();
+      expect(stops).toBe(2);
+      expect(process.listenerCount('SIGUSR2')).toBe(originalListeners);
+    } finally {
+      if (app.server) await app.stop(true);
+    }
+  });
+
+  test('runs native onStop once when an external stop overlaps a signal and a drain timeout', async () => {
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    let stops = 0;
+    let url: URL;
+    const listen = { hostname: '127.0.0.1', port: 0 };
+    const app = new Elysia()
+      .onStart(({ server }) => {
+        url = server!.url;
+      })
+      .use(gracefulShutdown({ signals: ['SIGUSR2'], timeout: 1_000, drainTimeout: 10 }))
+      .get('/', async () => {
+        started.resolve();
+        await finish.promise;
+        return 'ok';
+      })
+      .onStop(() => {
+        stops++;
+      });
+    const originalListen = app.listen;
+    app.listen(listen);
+    const first = app.server!;
+    try {
+      const response = fetch(app.server!.url).then(
+        (result) => result.text(),
+        () => 'closed',
+      );
+      await started.promise;
+      const direct = app.stop(false);
+      process.emit('SIGUSR2');
+      expect(() => originalListen(listen)).toThrow('cannot be restarted');
+      expect(app.server).toBe(first);
+      await expect(fetch(url!)).rejects.toBeInstanceOf(Error);
+      await app.decorator.gracefulShutdown.runShutdown();
+      expect(app.decorator.gracefulShutdown.store.outcome).toBe('timed_out');
+      expect(() => originalListen(listen)).toThrow('cannot be restarted');
+      expect(app.server).toBe(first);
+      await expect(fetch(url!)).rejects.toBeInstanceOf(Error);
+      finish.resolve();
+      await direct;
+      await response;
+      expect(stops).toBe(1);
+    } finally {
+      finish.resolve();
+      if (app.server) await app.stop(true);
+    }
+  });
+
+  test('releases its listener when an earlier native onStop callback throws', async () => {
+    const originalListeners = process.listenerCount('SIGUSR2');
+    const app = new Elysia()
+      .onStop(() => {
+        throw new Error('native stop hook failed');
+      })
+      .use(gracefulShutdown({ signals: ['SIGUSR2'] }))
+      .listen({ hostname: '127.0.0.1', port: 0 });
+    await expect(app.stop(true)).rejects.toThrow('native stop hook failed');
+    expect(app.server).toBeNull();
+    expect(app.decorator.gracefulShutdown.store.state).toBe('idle');
+    expect(process.listenerCount('SIGUSR2')).toBe(originalListeners);
+  });
+
+  test('reports a concurrent direct stop failure to both callers and releases its signal listener', async () => {
+    const originalListeners = process.listenerCount('SIGUSR2');
+    const errors: unknown[] = [];
+    const failure = new Error('external onStop failed');
+    const app = new Elysia()
+      .onStop(() => {
+        throw failure;
+      })
+      .use(
         gracefulShutdown({
-          drainTimeout: 31_000,
-          timeout: 30_000,
-        });
-      }).toThrow('gracefulShutdown: drainTimeout must be less than or equal to timeout');
-    });
-
-    test('throws when drainTimeout exceeds the default timeout', () => {
-      expect(() => {
-        gracefulShutdown({
-          drainTimeout: 31_000,
-        });
-      }).toThrow('gracefulShutdown: drainTimeout must be less than or equal to timeout');
-    });
+          signals: ['SIGUSR2'],
+          onError: ({ error }) => {
+            errors.push(error);
+          },
+        }),
+      )
+      .listen({ hostname: '127.0.0.1', port: 0 });
+    const failed = app.stop().catch((error: unknown) => error);
+    process.emit('SIGUSR2');
+    await app.decorator.gracefulShutdown.runShutdown();
+    expect(await failed).toBe(failure);
+    expect(app.decorator.gracefulShutdown.store.outcome).toBe('failed');
+    expect(errors).toEqual([failure]);
+    expect(process.listenerCount('SIGUSR2')).toBe(originalListeners);
   });
 
-  describe('runShutdown', () => {
-    test('passes through the provided reason and signal', async () => {
-      const plugin = gracefulShutdown();
-      const contexts: Array<{ reason: 'signal' | 'manual'; signal?: string }> = [];
-      const gracefulShutdownDecorator = plugin.decorator.gracefulShutdown;
-
-      gracefulShutdownDecorator.options.onShutdown = ({
-        reason,
-        signal,
-      }: {
-        reason: 'signal' | 'manual';
-        signal?: string;
-      }) => {
-        contexts.push({ reason, signal });
-      };
-
-      await gracefulShutdownDecorator.runShutdown('signal', 'SIGTERM');
-
-      expect(contexts).toEqual([{ reason: 'signal', signal: 'SIGTERM' }]);
-      expect(gracefulShutdownDecorator.store.state).toBe('completed');
-    });
-  });
-
-  describe('request lifecycle', () => {
-    test('exports afterResponse to parent routes when used as a plugin', () => {
-      const plugin = gracefulShutdown();
-      const app = new Elysia().use(plugin).get('/', () => 'ok');
-
-      expect(plugin.event.afterResponse).toHaveLength(1);
-      expect(app.event.request).toHaveLength(1);
-      expect(app.event.afterResponse).toHaveLength(1);
-    });
-
-    test('tracks accepted requests until afterResponse completes', () => {
-      const plugin = gracefulShutdown();
-      const gracefulShutdownDecorator = plugin.decorator.gracefulShutdown;
-      const requestHook = getHook(plugin.event.request?.[0], 'request');
-      const afterResponseHook = getHook(plugin.event.afterResponse?.[0], 'afterResponse');
-      const request = new Request('http://localhost/accepted');
-      const context = {
-        request,
-        responseValue: undefined,
-        response: undefined,
-        set: {},
-      } as { request: Request; responseValue: unknown; response: unknown; set: { status?: number } };
-      const differentAfterResponseContext = {
-        request: new Request('http://localhost/accepted'),
-        responseValue: undefined,
-        response: undefined,
-        set: {},
-      } as { request: Request; responseValue: unknown; response: unknown; set: { status?: number } };
-
-      requestHook.fn(context);
-      requestHook.fn(context);
-
-      expect(gracefulShutdownDecorator.store.activeRequestCount).toBe(1);
-
-      afterResponseHook.fn(differentAfterResponseContext);
-      expect(gracefulShutdownDecorator.store.activeRequestCount).toBe(1);
-
-      afterResponseHook.fn(context);
-      afterResponseHook.fn(context);
-
-      expect(gracefulShutdownDecorator.store.activeRequestCount).toBe(0);
-    });
-
-    test('rejects requests with 503 while shutdown is in progress', () => {
-      const plugin = gracefulShutdown();
-      const gracefulShutdownDecorator = plugin.decorator.gracefulShutdown;
-      const context = {
-        request: new Request('http://localhost/rejected-during-shutdown'),
-        set: {},
-      } as { request: Request; set: { status?: number } };
-      const requestHook = getHook(plugin.event.request?.[0], 'request');
-
-      gracefulShutdownDecorator.store.begin({ reason: 'manual' });
-
-      const response = requestHook.fn(context);
-
-      expect(context.set.status).toBe(503);
-      expect(response).toBe('Service Unavailable');
-      expect(gracefulShutdownDecorator.store.activeRequestCount).toBe(0);
-    });
-
-    test('rejects requests with 503 after shutdown has completed', () => {
-      const plugin = gracefulShutdown();
-      const gracefulShutdownDecorator = plugin.decorator.gracefulShutdown;
-      const context = {
-        request: new Request('http://localhost/rejected-after-shutdown'),
-        set: {},
-      } as { request: Request; set: { status?: number } };
-      const requestHook = getHook(plugin.event.request?.[0], 'request');
-
-      gracefulShutdownDecorator.store.complete();
-
-      const response = requestHook.fn(context);
-
-      expect(context.set.status).toBe(503);
-      expect(response).toBe('Service Unavailable');
-      expect(gracefulShutdownDecorator.store.activeRequestCount).toBe(0);
-    });
-  });
-
-  describe('signal lifecycle', () => {
-    test('registers handlers on start and removes them on stop', async () => {
-      const plugin = gracefulShutdown({ signals: ['SIGTERM'] });
-      const registered = new Map<string, () => void>();
-      const originalOn = process.on;
-      const originalOff = process.off;
-
-      const fakeApp = {
-        stop: async () => undefined,
-      };
-
-      process.on = ((signal: NodeJS.Signals, handler: () => void) => {
-        registered.set(signal, handler);
-        return process;
-      }) as typeof process.on;
-
-      process.off = ((signal: NodeJS.Signals) => {
-        registered.delete(signal);
-        return process;
-      }) as typeof process.off;
-
-      try {
-        const startHook = getHook(plugin.event.start?.[0], 'start');
-        const stopHook = getHook(plugin.event.stop?.[0], 'stop');
-
-        await startHook.fn(fakeApp);
-
-        expect(registered.has('SIGTERM')).toBe(true);
-
-        stopHook.fn(fakeApp);
-
-        expect(registered.size).toBe(0);
-      } finally {
-        process.on = originalOn;
-        process.off = originalOff;
-      }
-    });
-
-    test('attempts app.stop even when shutdown hooks throw', async () => {
-      const errors: Array<{ phase: 'shutdown' | 'stop' | 'timeout'; error: unknown; signal?: string }> = [];
-      const plugin = gracefulShutdown({
-        signals: ['SIGTERM'],
-        onShutdown: () => {
-          throw new Error('cleanup failed');
-        },
-        onError: ({ phase, error, signal }) => {
-          errors.push({ phase, error, signal });
-        },
-      });
-      const registered = new Map<string, () => void>();
-      const originalOn = process.on;
-      const originalOff = process.off;
-      let stopCalls = 0;
-
-      const fakeApp = {
-        stop: async (_closeActiveConnections?: boolean) => {
-          stopCalls += 1;
-        },
-      };
-
-      process.on = ((signal: NodeJS.Signals, handler: () => void) => {
-        registered.set(signal, handler);
-        return process;
-      }) as typeof process.on;
-
-      process.off = ((signal: NodeJS.Signals) => {
-        registered.delete(signal);
-        return process;
-      }) as typeof process.off;
-
-      try {
-        const startHook = getHook(plugin.event.start?.[0], 'start');
-
-        await startHook.fn(fakeApp);
-
-        const handler = registered.get('SIGTERM');
-
-        expect(handler).toBeDefined();
-
-        handler?.();
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
-        expect(errors).toHaveLength(1);
-        expect(errors[0]?.phase).toBe('shutdown');
-        expect(errors[0]?.signal).toBe('SIGTERM');
-        expect(errors[0]?.error).toBeInstanceOf(Error);
-        expect(stopCalls).toBe(1);
-        expect(plugin.decorator.gracefulShutdown.store.state).toBe('completed');
-      } finally {
-        process.on = originalOn;
-        process.off = originalOff;
-      }
-    });
-
-    test('reports app.stop failures through onError', async () => {
-      const errors: Array<{ phase: 'shutdown' | 'stop' | 'timeout'; error: unknown; signal?: string }> = [];
-      const plugin = gracefulShutdown({
-        signals: ['SIGTERM'],
-        onError: ({ phase, error, signal }) => {
-          errors.push({ phase, error, signal });
-        },
-      });
-      const registered = new Map<string, () => void>();
-      const originalOn = process.on;
-      const originalOff = process.off;
-
-      const fakeApp = {
-        stop: async (_closeActiveConnections?: boolean) => {
-          throw new Error('stop failed');
-        },
-      };
-
-      process.on = ((signal: NodeJS.Signals, handler: () => void) => {
-        registered.set(signal, handler);
-        return process;
-      }) as typeof process.on;
-
-      process.off = ((signal: NodeJS.Signals) => {
-        registered.delete(signal);
-        return process;
-      }) as typeof process.off;
-
-      try {
-        const startHook = getHook(plugin.event.start?.[0], 'start');
-
-        await startHook.fn(fakeApp);
-
-        const handler = registered.get('SIGTERM');
-
-        expect(handler).toBeDefined();
-
-        handler?.();
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
-        expect(errors).toHaveLength(1);
-        expect(errors[0]?.phase).toBe('stop');
-        expect(errors[0]?.signal).toBe('SIGTERM');
-        expect(errors[0]?.error).toBeInstanceOf(Error);
-      } finally {
-        process.on = originalOn;
-        process.off = originalOff;
-      }
-    });
-
-    test('forces app.stop(true) when the overall shutdown timeout expires', async () => {
-      const errors: Array<{ phase: 'shutdown' | 'stop' | 'timeout'; error: unknown; signal?: string }> = [];
-      const stopCalls: boolean[] = [];
-      const plugin = gracefulShutdown({
-        signals: ['SIGTERM'],
-        timeout: 10,
-        onShutdown: async () => {
-          await new Promise((resolve) => setTimeout(resolve, 30));
-        },
-        onError: ({ phase, error, signal }) => {
-          errors.push({ phase, error, signal });
-        },
-      });
-      const registered = new Map<string, () => void>();
-      const originalOn = process.on;
-      const originalOff = process.off;
-
-      const fakeApp = {
-        stop: async (closeActiveConnections?: boolean) => {
-          stopCalls.push(closeActiveConnections === true);
-        },
-      };
-
-      process.on = ((signal: NodeJS.Signals, handler: () => void) => {
-        registered.set(signal, handler);
-        return process;
-      }) as typeof process.on;
-
-      process.off = ((signal: NodeJS.Signals) => {
-        registered.delete(signal);
-        return process;
-      }) as typeof process.off;
-
-      try {
-        const startHook = getHook(plugin.event.start?.[0], 'start');
-
-        await startHook.fn(fakeApp);
-
-        const handler = registered.get('SIGTERM');
-
-        expect(handler).toBeDefined();
-
-        handler?.();
-        await new Promise((resolve) => setTimeout(resolve, 20));
-
-        expect(stopCalls).toEqual([true]);
-        expect(errors).toHaveLength(1);
-        expect(errors[0]?.phase).toBe('timeout');
-        expect(errors[0]?.signal).toBe('SIGTERM');
-        expect(errors[0]?.error).toBeInstanceOf(Error);
-      } finally {
-        process.on = originalOn;
-        process.off = originalOff;
-      }
-    });
-
-    test('runs finally after timeout escalation finishes', async () => {
-      const calls: string[] = [];
-      const plugin = gracefulShutdown({
-        signals: ['SIGTERM'],
-        timeout: 10,
-        finally: ({ state }) => {
-          calls.push(`finally:${state}`);
-        },
-        onError: ({ phase }) => {
-          calls.push(`error:${phase}`);
-        },
-      });
-      const registered = new Map<string, () => void>();
-      const originalOn = process.on;
-      const originalOff = process.off;
-
-      const fakeApp = {
-        stop: async (closeActiveConnections?: boolean) => {
-          calls.push(`stop:${closeActiveConnections === true ? 'force' : 'graceful'}:start`);
-
-          if (closeActiveConnections !== true) {
-            await new Promise((resolve) => setTimeout(resolve, 30));
-          }
-
-          calls.push(`stop:${closeActiveConnections === true ? 'force' : 'graceful'}:end`);
-        },
-      };
-
-      process.on = ((signal: NodeJS.Signals, handler: () => void) => {
-        registered.set(signal, handler);
-        return process;
-      }) as typeof process.on;
-
-      process.off = ((signal: NodeJS.Signals) => {
-        registered.delete(signal);
-        return process;
-      }) as typeof process.off;
-
-      try {
-        const startHook = getHook(plugin.event.start?.[0], 'start');
-
-        await startHook.fn(fakeApp);
-
-        const handler = registered.get('SIGTERM');
-
-        expect(handler).toBeDefined();
-
-        handler?.();
-        await new Promise((resolve) => setTimeout(resolve, 20));
-
-        expect(calls).toEqual([
-          'stop:graceful:start',
-          'error:timeout',
-          'stop:force:start',
-          'stop:force:end',
-          'finally:completed',
-        ]);
-        expect(plugin.decorator.gracefulShutdown.store.state).toBe('completed');
-      } finally {
-        process.on = originalOn;
-        process.off = originalOff;
-      }
-    });
-
-    test('uses 30_000ms as the default overall shutdown timeout', async () => {
-      const plugin = gracefulShutdown({
-        signals: ['SIGTERM'],
-      });
-      const registered = new Map<string, () => void>();
-      const originalOn = process.on;
-      const originalOff = process.off;
-      const originalSetTimeout = globalThis.setTimeout;
-      const timeoutCalls: number[] = [];
-
-      const fakeApp = {
-        stop: async (_closeActiveConnections?: boolean) => undefined,
-      };
-
-      process.on = ((signal: NodeJS.Signals, handler: () => void) => {
-        registered.set(signal, handler);
-        return process;
-      }) as typeof process.on;
-
-      process.off = ((signal: NodeJS.Signals) => {
-        registered.delete(signal);
-        return process;
-      }) as typeof process.off;
-
-      globalThis.setTimeout = ((handler: TimerHandler, timeout?: number) => {
-        timeoutCalls.push(timeout ?? 0);
-        return originalSetTimeout(handler, timeout);
-      }) as typeof globalThis.setTimeout;
-
-      try {
-        const startHook = getHook(plugin.event.start?.[0], 'start');
-
-        await startHook.fn(fakeApp);
-
-        const handler = registered.get('SIGTERM');
-
-        expect(handler).toBeDefined();
-
-        handler?.();
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
-        expect(timeoutCalls).toContain(30_000);
-      } finally {
-        process.on = originalOn;
-        process.off = originalOff;
-        globalThis.setTimeout = originalSetTimeout;
-      }
-    });
-
-    test('swallows errors thrown by onError to preserve fail-safe shutdown', async () => {
-      const plugin = gracefulShutdown({
-        signals: ['SIGTERM'],
-        onShutdown: () => {
-          throw new Error('cleanup failed');
-        },
-        onError: () => {
-          throw new Error('reporting failed');
-        },
-      });
-      const registered = new Map<string, () => void>();
-      const originalOn = process.on;
-      const originalOff = process.off;
-      let stopCalls = 0;
-
-      const fakeApp = {
-        stop: async (_closeActiveConnections?: boolean) => {
-          stopCalls += 1;
-        },
-      };
-
-      process.on = ((signal: NodeJS.Signals, handler: () => void) => {
-        registered.set(signal, handler);
-        return process;
-      }) as typeof process.on;
-
-      process.off = ((signal: NodeJS.Signals) => {
-        registered.delete(signal);
-        return process;
-      }) as typeof process.off;
-
-      try {
-        const startHook = getHook(plugin.event.start?.[0], 'start');
-
-        await startHook.fn(fakeApp);
-
-        const handler = registered.get('SIGTERM');
-
-        expect(handler).toBeDefined();
-
-        handler?.();
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
-        expect(stopCalls).toBe(1);
-      } finally {
-        process.on = originalOn;
-        process.off = originalOff;
-      }
-    });
+  test('attaches a lazy plugin after its module resolves before listen', async () => {
+    const plugin = gracefulShutdown({ signals: [] });
+    const app = new Elysia().use(Promise.resolve(plugin));
+    await app.modules;
+    app.listen({ hostname: '127.0.0.1', port: 0 });
+
+    try {
+      await app.decorator.gracefulShutdown.runShutdown();
+      expect(app.decorator.gracefulShutdown.store.outcome).toBe('completed');
+      expect(app.server).toBeNull();
+    } finally {
+      if (app.server) await app.stop(true);
+    }
   });
 });

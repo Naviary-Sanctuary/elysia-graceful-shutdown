@@ -23,7 +23,5 @@ body:
     attributes:
       label: Scope check
       options:
-        - label: This request is still centered on a lightweight Stage 3 decorator DI library.
-          required: true
-        - label: This request does not require framework-specific behavior in the base package.
+        - label: This request concerns graceful shutdown for Elysia applications running on Bun.
           required: true

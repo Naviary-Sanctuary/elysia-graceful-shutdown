@@ -1,8 +1,6 @@
 import { Elysia } from 'elysia';
 import { gracefulShutdown } from '../src';
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
 const graceful = gracefulShutdown({
   signals: ['SIGINT', 'SIGTERM'],
   preShutdown: ({ signal, activeRequestCount }) => {
@@ -17,11 +15,12 @@ const graceful = gracefulShutdown({
       activeRequestCount,
     });
 
-    await sleep(300);
+    await Bun.sleep(300);
   },
-  finally: ({ state, activeRequestCount }) => {
+  finally: ({ state, outcome, activeRequestCount }) => {
     console.log('[graceful-shutdown] finally', {
       state,
+      outcome,
       activeRequestCount,
     });
   },
@@ -39,16 +38,7 @@ const app = new Elysia()
   .get('/', () => {
     return {
       ok: true,
-      message: 'use /slow/5000, then press Ctrl+C and call /status from another terminal',
-    };
-  })
-  .get('/status', ({ gracefulShutdown }) => {
-    return {
-      state: gracefulShutdown.store.state,
-      reason: gracefulShutdown.store.reason ?? null,
-      signal: gracefulShutdown.store.signal ?? null,
-      startedAt: gracefulShutdown.store.startedAt ?? null,
-      activeRequestCount: gracefulShutdown.store.activeRequestCount,
+      message: 'use /slow/5000, then press Ctrl+C and watch the shutdown logs',
     };
   })
   .get('/slow/:ms', async ({ params, gracefulShutdown }) => {
@@ -60,7 +50,7 @@ const app = new Elysia()
       state: gracefulShutdown.store.state,
     });
 
-    await sleep(duration);
+    await Bun.sleep(duration);
 
     console.log('[request] slow:end', {
       duration,
@@ -81,8 +71,7 @@ app.listen(3000);
 console.log('request drain example listening on http://localhost:3000');
 console.log('1) In terminal A: curl http://localhost:3000/slow/5000');
 console.log('2) While it is running, press Ctrl+C in this terminal');
-console.log('3) In terminal B: curl http://localhost:3000/status');
-console.log('4) In terminal B: curl -i http://localhost:3000/');
+console.log('3) In terminal B: curl -i http://localhost:3000/');
 console.log(
-  'Expected: the in-flight /slow request finishes, new requests return 503, and shutdown logs show the active request count draining to zero before cleanup continues.',
+  'Expected: the in-flight /slow request finishes, new connections fail, and shutdown logs show the active request count draining to zero before cleanup continues.',
 );

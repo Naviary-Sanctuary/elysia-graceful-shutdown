@@ -3,13 +3,6 @@ import { gracefulShutdown } from '../src';
 
 const connections = new Set<string>();
 
-const closeConnections = async () => {
-  for (const id of connections) {
-    console.log(`closing connection: ${id}`);
-    connections.delete(id);
-  }
-};
-
 const app = new Elysia()
   .use(
     gracefulShutdown({
@@ -17,12 +10,15 @@ const app = new Elysia()
       preShutdown: ({ signal }) => {
         console.log(`shutdown started by ${signal ?? 'manual trigger'}`);
       },
-      onShutdown: async ({ reason }) => {
+      onShutdown: ({ reason }) => {
         console.log(`running cleanup for ${reason}`);
-        await closeConnections();
+        connections.forEach((id) => {
+          console.log(`closing connection: ${id}`);
+        });
+        connections.clear();
       },
-      finally: ({ state }) => {
-        console.log('shutdown finished', { state });
+      finally: ({ state, outcome }) => {
+        console.log('shutdown finished', { state, outcome });
       },
     }),
   )

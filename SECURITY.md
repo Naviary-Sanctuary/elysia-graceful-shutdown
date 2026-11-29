@@ -15,9 +15,4 @@ Please report vulnerabilities through GitHub Security Advisories for this reposi
 
 ## Scope notes
 
-Reports are especially helpful when they involve:
-
-- unexpected code execution through provider factories or container hooks;
-- token collisions or registry behavior that can resolve the wrong dependency;
-- metadata leaks that expose implementation details across package boundaries; or
-- denial-of-service style resolution loops that can be triggered by untrusted input.
+For reports involving shutdown, include the Bun, Elysia, and plugin versions, your shutdown configuration, and the observed impact. For example, describe whether active connections kept the server alive past its deadline or cleanup ran while requests were still using shared resources.

@@ -4,7 +4,22 @@ Thank you for contributing to `elysia-graceful-shutdown`.
 
 ## Scope
 
-This repository is focused on a small, explicit DI core for standard ECMAScript decorators. Please keep proposals aligned with that goal and avoid bundling unrelated framework abstractions into the base package.
+This repository provides graceful shutdown for Elysia applications using the Bun adapter. Keep changes focused on HTTP request draining, shutdown lifecycle hooks, and server termination.
+
+Bun 1.4.0 is the minimum supported runtime because it allows `server.stop(true)` to close active connections after graceful `server.stop(false)` has started. CI tests both Bun 1.4.0 and the latest stable release. Elysia is a peer dependency so the app and plugin share one installation. The development dependency pins the lowest supported Elysia version, 1.4.29.
+
+## Local checks
+
+```bash
+bun install --frozen-lockfile
+bun run lint
+bun run fmt:check
+bun run typecheck
+bun run test
+bun pm pack --dry-run
+```
+
+Packing and publishing run `prepack`, which builds the JavaScript and type declarations in `dist`. Do not use `--ignore-scripts` when preparing a release unless you have already built and verified the package contents.
 
 ## Before you open a pull request
 
@@ -23,8 +38,8 @@ Install or reinstall them locally with `bun run hooks:install`.
 
 ## Pull request checklist
 
-- PR CI runs lint, format, typecheck, test, and build checks automatically.
+- PR CI runs lint, format, typecheck, test, build, and package checks automatically.
 - the change is focused and documented;
 - scripts in the local checks section pass;
-- package exports and Node compatibility were kept intact;
+- package exports and compatibility with the minimum Bun version were kept intact;
 - new behavior includes tests or a clear explanation for why tests are not needed.

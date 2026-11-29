@@ -1,172 +1,382 @@
 import { describe, expect, test } from 'bun:test';
-import { shutdown } from '../../src/core';
-import { GracefulShutdownStore } from '../../src/core';
+import { Elysia, type AnyElysia } from 'elysia';
+import { GracefulShutdownLifecycle } from '../../src/core/index.js';
 
-describe('shutdown', () => {
-  describe('shutdown', () => {
-    test('runs hooks in order and completes the store', async () => {
-      const store = new GracefulShutdownStore();
-      const calls: string[] = [];
+describe('GracefulShutdownLifecycle', () => {
+  test('shares one promise, waits for native drain, and preserves lifecycle order', async () => {
+    const events: string[] = [];
+    const drain = Promise.withResolvers<void>();
+    const pre = Promise.withResolvers<void>();
+    let reentrant: Promise<void> | undefined;
+    const lifecycle = new GracefulShutdownLifecycle({
+      signals: [],
+      timeout: 1_000,
+      preShutdown: async () => {
+        events.push('pre');
+        reentrant = lifecycle.run('signal', 'SIGINT');
+        await pre.promise;
+      },
+      onShutdown: ({ activeRequestCount }) => {
+        events.push(`cleanup:${activeRequestCount}`);
+      },
+      finally: ({ outcome, reason, state }) => {
+        events.push(`finally:${outcome}:${reason}:${state}`);
+      },
+    });
+    const server = {
+      pendingRequests: 1,
+      stop: (force?: boolean): Promise<void> => {
+        events.push(`native:${force}`);
+        return drain.promise;
+      },
+    } as NonNullable<AnyElysia['server']>;
+    lifecycle.attach({
+      server,
+      stop: async () => {
+        events.push('app.stop');
+        return new Elysia();
+      },
+    });
+    const first = lifecycle.run('manual');
+    const second = lifecycle.run('signal', 'SIGTERM');
+    expect(first).toBe(second);
+    await Bun.sleep(1);
+    expect(reentrant).toBe(first);
+    expect(events).toEqual(['native:false', 'pre']);
+    pre.resolve();
+    await Bun.sleep(1);
+    expect(events).toEqual(['native:false', 'pre']);
+    Object.assign(server, { pendingRequests: 0 });
+    drain.resolve();
+    await first;
+    expect(events).toEqual(['native:false', 'pre', 'cleanup:0', 'app.stop', 'finally:completed:manual:completed']);
+    expect(lifecycle.run()).toBe(first);
+  });
 
-      await shutdown({
-        store,
-        reason: 'manual',
-        options: {
-          preShutdown: ({ reason, state }) => {
-            calls.push(`pre:${reason}:${state}`);
-          },
-          onShutdown: ({ state }) => {
-            calls.push(`on:${state}`);
-          },
-          finally: ({ state }) => {
-            calls.push(`finally:${state}`);
-          },
+  test('drains work registered during preShutdown after the listener is already idle', async () => {
+    const nativeStopped = Promise.withResolvers<void>();
+    const registered = Promise.withResolvers<void>();
+    const work = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const lifecycle = new GracefulShutdownLifecycle({
+      signals: [],
+      timeout: 1_000,
+      preShutdown: async () => {
+        await nativeStopped.promise;
+        await Bun.sleep(0);
+        lifecycle.trackHandler(work.promise);
+        events.push('registered');
+        registered.resolve();
+      },
+      onShutdown: () => {
+        events.push('resources closed');
+      },
+    });
+    lifecycle.attach({
+      server: { pendingRequests: 0, stop: async () => nativeStopped.resolve() } as NonNullable<AnyElysia['server']>,
+      stop: async () => new Elysia(),
+    });
+
+    const running = lifecycle.run();
+    try {
+      await registered.promise;
+      await Bun.sleep(0);
+      expect(events).toEqual(['registered']);
+    } finally {
+      work.resolve();
+      await running;
+    }
+    expect(events).toEqual(['registered', 'resources closed']);
+    expect(lifecycle.outcome).toBe('completed');
+  });
+
+  test('times out a suspended preShutdown without starting cleanup later', async () => {
+    const pre = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const lifecycle = new GracefulShutdownLifecycle({
+      signals: [],
+      timeout: 20,
+      preShutdown: () => pre.promise,
+      onShutdown: () => {
+        events.push('cleanup');
+      },
+      onError: ({ phase }) => {
+        events.push(`error:${phase}`);
+      },
+      finally: ({ abortSignal, outcome }) => {
+        events.push(`finally:${outcome}:${abortSignal.aborted}`);
+      },
+    });
+    lifecycle.attach({
+      server: { pendingRequests: 0, stop: async () => undefined } as NonNullable<AnyElysia['server']>,
+      stop: async () => new Elysia(),
+    });
+    await lifecycle.run('manual');
+    expect(events).toEqual(['error:timeout', 'finally:timed_out:true']);
+    pre.resolve();
+    await Bun.sleep(5);
+    expect(events).toEqual(['error:timeout', 'finally:timed_out:true']);
+  });
+
+  test('bounds drain even when force-stop never resolves', async () => {
+    const events: string[] = [];
+    const never = new Promise<never>(() => {});
+    const lifecycle = new GracefulShutdownLifecycle({
+      signals: [],
+      timeout: 200,
+      drainTimeout: 10,
+      onShutdown: () => {
+        events.push('cleanup');
+      },
+      finally: ({ outcome }) => {
+        events.push(`finally:${outcome}`);
+      },
+      onError: ({ phase }) => {
+        events.push(phase);
+      },
+    });
+    lifecycle.attach({
+      server: {
+        pendingRequests: 1,
+        stop: (force?: boolean): Promise<void> => {
+          events.push(`native:${force}`);
+          return never;
+        },
+      } as NonNullable<AnyElysia['server']>,
+      stop: () => {
+        events.push('app.stop');
+        return never;
+      },
+    });
+    await lifecycle.run('manual');
+    expect(events).toEqual(['native:false', 'timeout', 'native:true', 'app.stop', 'finally:timed_out']);
+  });
+
+  test('awaits finally within the overall deadline when the forced server stop is still pending', async () => {
+    const events: string[] = [];
+    const lifecycle = new GracefulShutdownLifecycle({
+      signals: [],
+      timeout: 1_000,
+      drainTimeout: 5,
+      finally: async ({ outcome }) => {
+        events.push(`finally:${outcome}`);
+        await Bun.sleep(5);
+        events.push('finally:end');
+      },
+    });
+    lifecycle.attach({
+      server: { pendingRequests: 1, stop: () => new Promise<void>(() => {}) } as NonNullable<AnyElysia['server']>,
+      stop: () => new Promise<never>(() => {}),
+    });
+    await lifecycle.run();
+    expect(events).toEqual(['finally:timed_out', 'finally:end']);
+  });
+
+  test('bounds finally and reports a late rejection without an unhandled promise', async () => {
+    const final = Promise.withResolvers<void>();
+    const errors: string[] = [];
+    const lifecycle = new GracefulShutdownLifecycle({
+      signals: [],
+      timeout: 15,
+      finally: () => final.promise,
+      onError: ({ phase }) => {
+        errors.push(phase);
+      },
+    });
+    lifecycle.attach({
+      server: { pendingRequests: 0, stop: async () => undefined } as NonNullable<AnyElysia['server']>,
+      stop: async () => new Elysia(),
+    });
+    await lifecycle.run('manual');
+    expect(lifecycle.outcome).toBe('timed_out');
+    final.reject(new Error('late final failure'));
+    await Bun.sleep(1);
+    expect(errors).toEqual(['timeout', 'finally']);
+  });
+
+  test.each(['preShutdown', 'onShutdown', 'finally'] as const)(
+    'reports %s rejection even with a failing logger',
+    async (hook) => {
+      const phases: string[] = [];
+      let stops = 0;
+      let finalCalls = 0;
+      const lifecycle = new GracefulShutdownLifecycle({
+        signals: [],
+        timeout: 100,
+        finally: () => {
+          finalCalls += 1;
+        },
+        [hook]: async () => {
+          if (hook === 'finally') finalCalls += 1;
+          throw new Error(`${hook} failed`);
+        },
+        onError: async ({ phase }) => {
+          phases.push(phase);
+          throw new Error('logger failed');
         },
       });
-
-      expect(calls).toEqual(['pre:manual:shutting_down', 'on:shutting_down', 'finally:completed']);
-      expect(store.state).toBe('completed');
-      expect(store.reason).toBe('manual');
-    });
-
-    test('waits for active requests to drain before onShutdown', async () => {
-      const store = new GracefulShutdownStore();
-      const calls: string[] = [];
-
-      const token = store.startRequest();
-
-      const shutdownPromise = shutdown({
-        store,
-        reason: 'manual',
-        options: {
-          preShutdown: ({ activeRequestCount }) => {
-            calls.push(`pre:${activeRequestCount}`);
-          },
-          onShutdown: ({ activeRequestCount }) => {
-            calls.push(`on:${activeRequestCount}`);
-          },
-          finally: ({ activeRequestCount }) => {
-            calls.push(`finally:${activeRequestCount}`);
-          },
+      lifecycle.attach({
+        server: { pendingRequests: 0, stop: async () => undefined } as NonNullable<AnyElysia['server']>,
+        stop: async () => {
+          stops += 1;
+          return new Elysia();
         },
       });
+      await lifecycle.run('manual');
+      expect(phases).toEqual([hook === 'finally' ? 'finally' : 'shutdown']);
+      expect(finalCalls).toBe(1);
+      expect(stops).toBe(1);
+      expect(lifecycle.outcome).toBe('failed');
+      expect(lifecycle.toContext().abortSignal.reason).toEqual(new Error(`${hook} failed`));
+    },
+  );
 
-      await Promise.resolve();
-      calls.push('draining');
-      store.finishRequest(token);
-
-      await shutdownPromise;
-
-      expect(calls).toEqual(['pre:1', 'draining', 'on:0', 'finally:0']);
+  test('handles a native stop rejection while preShutdown is still pending', async () => {
+    const phases: string[] = [];
+    const lifecycle = new GracefulShutdownLifecycle({
+      signals: [],
+      timeout: 100,
+      preShutdown: () => new Promise<void>(() => {}),
+      onError: ({ phase }) => {
+        phases.push(phase);
+      },
     });
-
-    test('continues shutdown after the drain timeout expires', async () => {
-      const store = new GracefulShutdownStore();
-      const calls: string[] = [];
-
-      store.startRequest();
-
-      await shutdown({
-        store,
-        reason: 'manual',
-        options: {
-          drainTimeout: 10,
-          preShutdown: ({ activeRequestCount }) => {
-            calls.push(`pre:${activeRequestCount}`);
-          },
-          onShutdown: ({ activeRequestCount }) => {
-            calls.push(`on:${activeRequestCount}`);
-          },
-          finally: ({ activeRequestCount }) => {
-            calls.push(`finally:${activeRequestCount}`);
-          },
-        },
-      });
-
-      expect(calls).toEqual(['pre:1', 'on:1', 'finally:1']);
-      expect(store.state).toBe('completed');
-      expect(store.activeRequestCount).toBe(1);
+    lifecycle.attach({
+      server: {
+        pendingRequests: 0,
+        stop: (force?: boolean): Promise<void> =>
+          force ? Promise.resolve() : Promise.reject(new Error('native stop failed')),
+      } as NonNullable<AnyElysia['server']>,
+      stop: async () => new Elysia(),
     });
+    await lifecycle.run('manual');
+    expect(phases).toEqual(['stop']);
+    expect(lifecycle.outcome).toBe('failed');
+  });
 
-    test('does not run twice after shutdown has already started', async () => {
-      const store = new GracefulShutdownStore();
-      let onShutdownCalls = 0;
-
-      const firstShutdown = shutdown({
-        store,
-        reason: 'manual',
-        options: {
-          onShutdown: async () => {
-            onShutdownCalls += 1;
-            await new Promise((resolve) => setTimeout(resolve, 20));
-          },
-        },
-      });
-
-      const secondShutdown = shutdown({
-        store,
-        reason: 'signal',
-        signal: 'SIGTERM',
-        options: {
-          onShutdown: () => {
-            onShutdownCalls += 1;
-          },
-        },
-      });
-
-      await Promise.all([firstShutdown, secondShutdown]);
-
-      expect(onShutdownCalls).toBe(1);
-      expect(store.reason).toBe('manual');
-      expect(store.state).toBe('completed');
+  test('reports a failing Elysia stop and still finalizes once', async () => {
+    const events: string[] = [];
+    const lifecycle = new GracefulShutdownLifecycle({
+      signals: [],
+      onError: ({ phase }) => {
+        events.push(phase);
+      },
+      finally: () => {
+        events.push('finally');
+      },
     });
-
-    test('runs finally even if preShutdown throws', async () => {
-      const store = new GracefulShutdownStore();
-      const calls: string[] = [];
-
-      await expect(
-        shutdown({
-          store,
-          reason: 'manual',
-          options: {
-            preShutdown: () => {
-              calls.push('preShutdown');
-              throw new Error('preShutdown failed');
-            },
-            finally: ({ state }) => {
-              calls.push(`finally:${state}`);
-            },
-          },
-        }),
-      ).rejects.toThrow('preShutdown failed');
-
-      expect(calls).toEqual(['preShutdown', 'finally:completed']);
-      expect(store.state).toBe('completed');
+    lifecycle.attach({
+      server: { pendingRequests: 0, stop: async () => undefined } as NonNullable<AnyElysia['server']>,
+      stop: async () => {
+        throw new Error('stop failed');
+      },
     });
+    await lifecycle.run('manual');
+    expect(events).toEqual(['stop', 'finally']);
+    expect(lifecycle.outcome).toBe('failed');
+  });
 
-    test('runs finally even if onShutdown throws', async () => {
-      const store = new GracefulShutdownStore();
-      const calls: string[] = [];
-
-      await expect(
-        shutdown({
-          store,
-          reason: 'manual',
-          options: {
-            onShutdown: () => {
-              calls.push('onShutdown');
-              throw new Error('onShutdown failed');
-            },
-            finally: ({ state }) => {
-              calls.push(`finally:${state}`);
-            },
-          },
-        }),
-      ).rejects.toThrow('onShutdown failed');
-
-      expect(calls).toEqual(['onShutdown', 'finally:completed']);
-      expect(store.state).toBe('completed');
+  test('checks the deadline after synchronous hooks block the event loop', async () => {
+    const events: string[] = [];
+    const lifecycle = new GracefulShutdownLifecycle({
+      signals: [],
+      timeout: 5,
+      preShutdown: () => {
+        const until = performance.now() + 15;
+        while (performance.now() < until) {
+          // Simulate synchronous user work that prevents the timeout callback from running.
+        }
+      },
+      onShutdown: () => {
+        events.push('cleanup');
+      },
+      finally: ({ outcome }) => {
+        events.push(`finally:${outcome}`);
+      },
     });
+    lifecycle.attach({
+      server: { pendingRequests: 0, stop: async () => undefined } as NonNullable<AnyElysia['server']>,
+      stop: async () => new Elysia(),
+    });
+    await lifecycle.run();
+    expect(events).toEqual(['finally:timed_out']);
+  });
+
+  test.each(['preShutdown', 'onShutdown'] as const)('reports a late %s rejection after the deadline', async (hook) => {
+    const suspended = Promise.withResolvers<void>();
+    const phases: string[] = [];
+    const lifecycle = new GracefulShutdownLifecycle({
+      signals: [],
+      timeout: 10,
+      [hook]: () => suspended.promise,
+      onError: ({ phase }) => {
+        phases.push(phase);
+      },
+    });
+    lifecycle.attach({
+      server: { pendingRequests: 0, stop: async () => undefined } as NonNullable<AnyElysia['server']>,
+      stop: async () => new Elysia(),
+    });
+    await lifecycle.run();
+    expect(phases).toEqual(['timeout']);
+    suspended.reject(new Error('late hook failure'));
+    await Bun.sleep(1);
+    expect(phases).toEqual(['timeout', 'shutdown']);
+    expect(lifecycle.outcome).toBe('timed_out');
+  });
+
+  test('waits for async finally after an ordinary failure within the remaining deadline', async () => {
+    const finalized = Promise.withResolvers<void>();
+    const finalStarted = Promise.withResolvers<void>();
+    const lifecycle = new GracefulShutdownLifecycle({
+      signals: [],
+      timeout: 100,
+      preShutdown: () => {
+        throw new Error('pre failed');
+      },
+      finally: () => {
+        finalStarted.resolve();
+        return finalized.promise;
+      },
+    });
+    lifecycle.attach({
+      server: { pendingRequests: 0, stop: async () => undefined } as NonNullable<AnyElysia['server']>,
+      stop: async () => new Elysia(),
+    });
+    let finished = false;
+    const running = lifecycle.run().then(() => {
+      finished = true;
+    });
+    await finalStarted.promise;
+    await Bun.sleep(1);
+    expect(finished).toBe(false);
+    expect(lifecycle.state).toBe('shutting_down');
+    finalized.resolve();
+    await running;
+    expect(finished).toBe(true);
+    expect(lifecycle.state).toBe('completed');
+    expect(lifecycle.outcome).toBe('failed');
+  });
+
+  test('still enforces the finalization deadline after a previous failure', async () => {
+    const phases: string[] = [];
+    const lifecycle = new GracefulShutdownLifecycle({
+      signals: [],
+      timeout: 10,
+      preShutdown: () => {
+        throw new Error('pre failed');
+      },
+      finally: () => new Promise<void>(() => {}),
+      onError: ({ phase }) => {
+        phases.push(phase);
+      },
+    });
+    lifecycle.attach({
+      server: { pendingRequests: 0, stop: async () => undefined } as NonNullable<AnyElysia['server']>,
+      stop: async () => new Elysia(),
+    });
+    await lifecycle.run();
+    expect(phases).toEqual(['shutdown', 'timeout']);
+    expect(lifecycle.outcome).toBe('timed_out');
   });
 });

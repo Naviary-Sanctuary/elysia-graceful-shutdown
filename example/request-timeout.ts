@@ -1,8 +1,6 @@
 import { Elysia } from 'elysia';
 import { gracefulShutdown } from '../src';
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
 const app = new Elysia()
   .use(
     gracefulShutdown({
@@ -21,11 +19,13 @@ const app = new Elysia()
           activeRequestCount,
         });
 
-        await sleep(300);
+        await Bun.sleep(300);
       },
-      finally: ({ state, activeRequestCount }) => {
+      finally: ({ state, outcome, abortSignal, activeRequestCount }) => {
         console.log('[graceful-shutdown] finally', {
           state,
+          outcome,
+          aborted: abortSignal.aborted,
           activeRequestCount,
         });
       },
@@ -44,15 +44,6 @@ const app = new Elysia()
       message: 'use /slow/10000, then press Ctrl+C before it finishes',
     };
   })
-  .get('/status', ({ gracefulShutdown }) => {
-    return {
-      state: gracefulShutdown.store.state,
-      reason: gracefulShutdown.store.reason ?? null,
-      signal: gracefulShutdown.store.signal ?? null,
-      startedAt: gracefulShutdown.store.startedAt ?? null,
-      activeRequestCount: gracefulShutdown.store.activeRequestCount,
-    };
-  })
   .get('/slow/:ms', async ({ params, gracefulShutdown }) => {
     const duration = Number(params.ms);
 
@@ -62,7 +53,7 @@ const app = new Elysia()
       state: gracefulShutdown.store.state,
     });
 
-    await sleep(duration);
+    await Bun.sleep(duration);
 
     console.log('[request] slow:end', {
       duration,
@@ -85,7 +76,8 @@ console.log('timeout is set to 6000ms');
 console.log('drainTimeout is set to 3000ms');
 console.log('1) In terminal A: curl http://localhost:3000/slow/10000');
 console.log('2) Before it finishes, press Ctrl+C in this terminal');
-console.log('3) Watch onShutdown start after about 3 seconds when draining times out');
-console.log('4) If shutdown still does not finish by about 6 seconds, the plugin calls app.stop(true)');
-console.log('5) Bun may still let the server-side /slow handler finish its own work even after the connection closes');
-console.log('6) In terminal B, you can inspect state with: curl http://localhost:3000/status');
+console.log('3) After about 3 seconds, draining times out and the client connection closes');
+console.log('4) onShutdown is skipped; finally logs outcome: timed_out and aborted: true');
+console.log('5) The overall 6-second deadline also bounds hooks and finalization');
+console.log('6) Bun may let the server-side /slow handler finish after its connection closes');
+console.log('The listener closes as soon as shutdown starts; inspect terminal logs, not an HTTP status route.');

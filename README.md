@@ -1,34 +1,25 @@
 # elysia-graceful-shutdown
 
-Graceful shutdown plugin for Elysia.
+Graceful shutdown for **Elysia ^1.4.29** applications running on **Bun 1.4.0 or newer**.
 
-This plugin helps your Elysia app shut down in a predictable way when it receives termination signals such as SIGTERM or SIGINT.
+The plugin closes the server listener, waits for connections to drain and
+running Elysia handlers to finish, then runs cleanup. One overall deadline
+applies to both signal-driven and manual shutdown.
+Node.js and other Elysia runtime adapters are not supported.
 
-It provides:
-
-- signal handling
-- shutdown lifecycle hooks
-- in-flight request draining before cleanup
-
-## Table of Contents
-
-- [Installation](#installation)
-- [Usage](#usage)
-- [Shutdown Flow](#shutdown-flow)
-- [Options](#options)
-  - [`signals`](#signals)
-  - [`timeout`](#timeout)
-  - [`drainTimeout`](#draintimeout)
-  - [`preShutdown(context)`](#preshutdowncontext)
-  - [`onShutdown(context)`](#onshutdowncontext)
-  - [`onError(context)`](#onerrorcontext)
-  - [`finally(context)`](#finallycontext)
+Bun 1.4.0 is required because it supports forcing active connections closed
+with `server.stop(true)` after graceful `server.stop(false)` has started.
+See the [Bun 1.4 server shutdown changes](https://bun.com/blog/bun-v1.4#server-stop-now-closes-idle-connections-and-waits-for-in-flight-requests).
 
 ## Installation
 
 ```bash
-bun add elysia-graceful-shutdown
+bun add 'elysia@^1.4.29' elysia-graceful-shutdown
 ```
+
+The plugin uses your app's installation of Elysia. In npm workspaces, align
+Elysia versions across apps or use `npm install --install-strategy=nested`
+when apps require different versions.
 
 ## Usage
 
@@ -43,256 +34,235 @@ const app = new Elysia()
       timeout: 30_000,
       drainTimeout: 10_000,
       preShutdown: ({ activeRequestCount }) => {
-        console.log('shutdown begin', { activeRequestCount });
+        console.log('shutdown started', { activeRequestCount });
       },
-      onShutdown: async ({ activeRequestCount }) => {
-        console.log('all in-flight requests finished', { activeRequestCount });
-        await db.destroy();
+      onShutdown: ({ activeRequestCount }) => {
+        console.log('HTTP requests finished; clean up application resources', {
+          activeRequestCount,
+        });
       },
-      finally: async ({ signal, state, activeRequestCount }) => {
-        console.log('shutdown finished', { signal, state, activeRequestCount });
+      onError: ({ phase, error }) => {
+        console.error('shutdown failed', { phase, error });
+      },
+      finally: ({ state, outcome }) => {
+        console.log('shutdown finished', { state, outcome });
       },
     }),
   )
-  .get('/', () => 'hello');
+  .get('/', () => 'hello')
+  .listen(3000);
+```
 
+Create a fresh plugin for each server. If you use Elysia dispatch wrappers
+(`.wrap()`), install the shutdown plugin after them so their async work is
+included in the drain. When installing it through an async plugin, finish
+loading the modules before starting the listener.
+
+```typescript
+const app = new Elysia().use(import('./plugins/shutdown'));
+await app.modules;
 app.listen(3000);
 ```
 
-## Shutdown Flow
+Place resource cleanup in `onShutdown`. Track work that continues after a
+handler returns, such as asynchronous `onAfterResponse` hooks or queued jobs.
+Register that work before returning the response and await it in `onShutdown`
+before closing its database or other shared resources.
+For an async generator or a `ReadableStream` producer that uses shared
+resources, a client disconnect can release the socket while the producer is
+still awaiting I/O. Register a completion promise before sending the first
+chunk to include that work in the plugin's drain budget.
 
-```mermaid
-sequenceDiagram
-    participant P as Parent Process
-    participant S as Elysia Server
-    participant C as Client
-
-    Note over S,C: (1) Server is running normally
-
-    C->>S: Request
-    S-->>C: Response
-
-    P->>S: (2) SIGINT / SIGTERM
-    Note over S: shutdown initiated
-
-    S->>S: (3) preShutdown()
-    Note over S: state changes to shutting_down
-
-    Note over S: (4) reject new incoming requests
-
-    C->>S: Request during shutdown
-    S-->>C: Rejected / unavailable
-
-    Note over S: (5) wait for in-flight requests to finish
-    Note over S: continue after drainTimeout if requests are still running
-
-    S->>S: (6) onShutdown()
-    S->>S: (7) app.stop()
-    Note over S: force app.stop(true) after timeout
-    S->>S: (8) finally()
-
-    Note over S: (9) process terminates naturally
+```typescript
+app.get('/feed', async function* ({ gracefulShutdown }) {
+  const finished = Promise.withResolvers<void>();
+  gracefulShutdown.store.trackHandler(finished.promise);
+  try {
+    yield 'started';
+    yield await readNextRecord();
+  } finally {
+    finished.resolve();
+  }
+});
 ```
 
-The shutdown hooks receive `activeRequestCount`, which reflects the number of
-tracked in-flight HTTP requests at that phase of the shutdown flow.
+## Shutdown flow
 
-For runnable demos, see `example/request-drain.ts` and `example/request-timeout.ts`.
+The first configured signal or `runShutdown()` call starts one shared operation.
+Repeated calls return the same promise and do not repeat lifecycle hooks.
+
+1. Change state to `shutting_down` and stop accepting new connections.
+2. Run `preShutdown`.
+3. Wait for Bun's active connections to close and pending Elysia handler promises to settle, up to `drainTimeout`.
+4. Run `onShutdown` only if draining succeeded within the deadline.
+5. Call `app.stop()` to invoke Elysia's stop hooks.
+6. Run `finally` and finish the shutdown operation.
+
+Elysia invokes native `onStop` callbacks without awaiting their return values.
+Use the plugin's `onShutdown` for async cleanup that must finish before
+`runShutdown()` returns. After a timeout, a forced server stop can also finish
+after `finally`.
+
+The server listener closes before `preShutdown`. New clients may receive a
+connection error; the plugin does not promise an HTTP 503 response. A `/status`
+route on the same server is unavailable during shutdown. Use lifecycle logs
+or an independent monitoring endpoint instead.
+
+Request counts come from Bun's `server.pendingRequests`, so requests handled
+by nested Elysia plugins, streaming responses, and unmatched routes are included.
+This count does not include open WebSocket connections. Draining waits for
+Bun's `server.stop(false)`, which also waits for WebSockets and connections
+that have sent an incomplete request. Close WebSockets in `preShutdown` so
+they do not hold draining open until `drainTimeout` or the overall deadline.
+
+A client can disconnect while its Elysia handler is still running. Draining
+also waits for that handler even when `activeRequestCount` is already zero.
+Work registered with `store.trackHandler()` during `preShutdown` shares the
+same drain deadline, even when the last client has already disconnected.
+For custom callbacks registered directly in Bun's `serve.routes`, the app
+must track any work that continues after disconnection.
+
+If draining exceeds `drainTimeout`, the plugin aborts cooperative work, forces
+active connections closed, skips `onShutdown`, and finishes with outcome
+`timed_out`. The plugin starts `finally` and waits for its asynchronous
+work until the overall deadline.
+
+If the overall `timeout` expires, the plugin also forces active connections
+closed and stops waiting for unfinished hooks. It invokes `finally` once,
+but does not wait beyond the deadline for its asynchronous work. Elysia's
+native `onStop` can finish later if Bun is still waiting for user handler code.
+
+Closing a connection does not cancel arbitrary JavaScript, database calls,
+queued events, or timers. The plugin never calls `process.exit()`. Cooperate
+with `abortSignal` and release application-owned resources to let the process
+exit naturally.
+
+## Manual shutdown
+
+After the app has started, use the decorator to run the same complete shutdown
+flow, including server shutdown and the configured deadlines:
+
+```typescript
+const { runShutdown, store } = app.decorator.gracefulShutdown;
+await runShutdown();
+if (store.outcome !== 'completed') {
+  console.error('Shutdown ended with', store.outcome);
+}
+```
+
+Calling `runShutdown()` before `.listen()` rejects. Calling Elysia's `app.stop()`
+directly only performs Elysia's stop lifecycle; use `runShutdown()` when the
+plugin's hooks, draining, and deadline are required.
+Route application shutdown triggers through `runShutdown()` to preserve hook
+order. If a direct `app.stop()` is already in progress when a signal arrives,
+Elysia may invoke its own `onStop` hooks before the plugin completes cleanup.
+
+Do not await manual shutdown inside an active request handler: that request
+would be waiting for shutdown while shutdown is waiting for the request.
+Trigger it from application control code outside the HTTP request lifecycle.
 
 ## Options
 
-### `signals`
+| Option         | Default                 | Behavior                                                                                                                                      |
+| -------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `signals`      | `['SIGTERM', 'SIGINT']` | Process signals that start shutdown. Use `[]` for manual shutdown only.                                                                       |
+| `timeout`      | `30_000`                | Overall deadline in milliseconds, including `preShutdown`, draining, `onShutdown`, server stop, and `finally`.                                |
+| `drainTimeout` | Effective `timeout`     | Time allowed for HTTP connections, WebSockets, and running Elysia handlers to finish after `preShutdown`. The overall deadline still applies. |
+| `preShutdown`  | —                       | Stop producers and schedulers, and close WebSockets.                                                                                          |
+| `onShutdown`   | —                       | Clean up resources after all HTTP requests have finished.                                                                                     |
+| `onError`      | —                       | Report shutdown errors. Accepts synchronous or asynchronous callbacks.                                                                        |
+| `finally`      | —                       | Perform short final logging or finalization once.                                                                                             |
 
-Signals that trigger the shutdown flow.
+Timeout values must be finite integers between `0` and `2_147_483_647`
+milliseconds, and `drainTimeout` must not exceed the effective `timeout`.
+Signals are deduplicated; unsupported signals and the uncatchable `SIGKILL`
+and `SIGSTOP` are rejected. Invalid options throw when the plugin is created.
+Setting `timeout: 5_000` without `drainTimeout` gives draining the same
+5-second budget, bounded by the remaining overall deadline.
 
-Deafult:
+With `drainTimeout: 0`, pending handlers, HTTP requests, and WebSockets
+trigger immediate escalation after `preShutdown`. When those counts are zero,
+Bun gets one event-loop turn to confirm the listener drained. This lets an
+idle server run cleanup while still detecting an incomplete HTTP request.
 
-```typescript
-['SIGTERM', 'SIGINT'];
-```
+### Hook context
 
-### `timeout`
+`preShutdown`, `onShutdown`, and `finally` receive:
 
-Maximum time to allow the whole signal-driven shutdown flow to finish before
-the plugin force-stops the app with `app.stop(true)`.
+| Field                | Meaning                                                                                      |
+| -------------------- | -------------------------------------------------------------------------------------------- |
+| `reason`             | `'signal'` or `'manual'`.                                                                    |
+| `signal`             | The OS signal that triggered shutdown, if any.                                               |
+| `state`              | `'idle'`, `'shutting_down'`, or `'completed'`.                                               |
+| `startedAt`          | Shutdown start time as Unix milliseconds.                                                    |
+| `activeRequestCount` | Bun's active HTTP request count at this phase.                                               |
+| `abortSignal`        | An `AbortSignal` for cooperative cancellation when shutdown can no longer finish gracefully. |
+| `outcome`            | `'completed'`, `'timed_out'`, or `'failed'` once the result is known.                        |
 
-This is a shutdown deadline for the server lifecycle, not a guarantee that all
-already-running user-land work will be interrupted.
+The `finally` context contains the outcome at the start of finalization and
+`state: 'completed'`. An error or deadline during that hook can change the
+result. Read `store.outcome` after awaiting `runShutdown()` for the final
+result. At that point `store.state` is `'completed'`.
 
-This timeout covers:
-
-- `preShutdown(context)`
-- request draining
-- `onShutdown(context)`
-- `app.stop()`
-
-Value is in milliseconds.
-
-Default:
-
-```typescript
-30_000; // 30 seconds
-```
-
-```typescript
-new Elysia().use(
-  gracefulShutdown({
-    timeout: 30_000,
-  }),
-);
-```
-
-What this option guarantees:
-
-- the plugin stops accepting new work through the normal shutdown flow
-- the plugin escalates from `app.stop()` to `app.stop(true)` when the deadline is exceeded
-- active connections are force-terminated at the Bun server level
-
-What this option does not guarantee:
-
-- arbitrary user-land handler code is preempted immediately
-- long-running async work such as `sleep()`, database calls, or external API work is cancelled automatically
-
-On Bun, `app.stop(true)` immediately terminates active connections, but a
-long-running async handler may still finish its own work after the client
-connection has been closed.
-
-### `drainTimeout`
-
-Maximum time to wait for tracked in-flight HTTP requests to drain before the
-shutdown flow continues.
-
-This is narrower than `timeout`: `drainTimeout` only limits the request-drain
-phase, while `timeout` limits the whole signal-driven shutdown path.
-
-In other words:
-
-- `drainTimeout` controls how long the plugin waits for tracked requests before moving on
-- `timeout` controls when the plugin stops waiting for the overall shutdown lifecycle and escalates to `app.stop(true)`
-
-Constraint:
-
-- `drainTimeout` must be less than or equal to `timeout`
-- if you omit `timeout`, the default `30_000` still applies to this rule
-
-The plugin validates this at startup and throws if `drainTimeout` is greater
-than the effective `timeout`, because otherwise the broader shutdown deadline
-would expire before the request-drain budget could ever be used fully.
-
-Value is in milliseconds.
-
-Default:
+Pass `abortSignal` to APIs that accept it, and check it before starting later
+work in an asynchronous hook:
 
 ```typescript
-30_000; // 30 seconds
+gracefulShutdown({
+  onShutdown: async ({ abortSignal }) => {
+    abortSignal.throwIfAborted();
+    await fetch('https://example.com/worker/stopped', {
+      method: 'POST',
+      signal: abortSignal,
+    });
+  },
+});
 ```
 
-```typescript
-new Elysia().use(
-  gracefulShutdown({
-    drainTimeout: 30_000,
-  }),
-);
+A callback already running when a deadline expires cannot be interrupted
+without its cooperation. The plugin does not start later cleanup hooks after
+a timeout, even if an earlier callback eventually returns.
+
+### Error context
+
+`onError` receives `{ phase, error, signal }`. The `phase` is:
+
+- `shutdown`: `preShutdown` or `onShutdown` failed.
+- `stop`: stopping the server failed.
+- `timeout`: the drain budget or overall deadline elapsed.
+- `finally`: the final hook failed.
+
+Errors thrown or rejected by `onError` are contained so reporting cannot break
+server shutdown. The plugin does not await asynchronous error reporters, even
+when time remains before the deadline. Use `finally` for final logging that
+must be awaited within the remaining shutdown budget.
+
+## Examples
+
+Run with Bun 1.4.0 or newer:
+
+```bash
+bun example/basic.ts
+bun example/request-drain.ts
+bun example/request-timeout.ts
 ```
 
-### `preShutdown(context)`
+Run one example at a time; each listens on port 3000. The examples print
+commands and expected outcomes. Inspect the terminal logs during shutdown,
+since the HTTP listener is already closed.
 
-Runs at the beginning of the shutdown flow.
+## Migrating from 0.1.x
 
-Use this when you need to perform very early shutdown work before the plugin
-waits for tracked in-flight requests to drain and before the main cleanup phase.
-
-Examples:
-
-- marming internal state as shutting down
-- stopping schedulers
-- preparing the app for shutdown
-- loggin shutdown start
-
-```typescript
-new Elysia().use(
-  gracefulShutdown({
-    preShutdown: (context) => {
-      console.log('Shutdown begin');
-      console.log('Shutdown Signal: ', context.signal);
-    },
-  }),
-);
-```
-
-### `onShutdown(context)`
-
-Runs during the main cleanup phase, after tracked in-flight requests have
-finished or after the configured `drainTimeout` has elapsed.
-
-Use this for resource cleanup such as:
-
-- Closing database connections
-- Disconnecting Redis
-- Stoping queue consumeer
-- Shutting down background workers
-
-```typescript
-new Elysia().use(
-  gracefulShutdown({
-    onShutdown: async (context) => {
-      console.log('Clean up');
-      await datasource.destroy();
-      await eventStore.end();
-    },
-  }),
-);
-```
-
-### `onError(context)`
-
-Runs when the plugin catches an error during signal-driven shutdown.
-
-Use this to forward shutdown failures to your application's logger or
-observability pipeline instead of letting the plugin write directly to stderr.
-
-The `phase` field is one of:
-
-- `shutdown`: a lifecycle hook failed
-- `stop`: `app.stop()` failed
-- `timeout`: the overall shutdown deadline elapsed and the plugin escalated to `app.stop(true)`
-
-For `phase: 'timeout'`, this means the plugin hit the server shutdown deadline.
-It does not necessarily mean every already-running handler was synchronously
-aborted in user land.
-
-```typescript
-new Elysia().use(
-  gracefulShutdown({
-    onError: ({ phase, error, signal }) => {
-      logger.error('graceful shutdown failed', {
-        phase,
-        signal,
-        error,
-      });
-    },
-  }),
-);
-```
-
-### `finally(context)`
-
-Runs at the end of the shutdown flow.
-
-Use this for short final work such as:
-
-- final logging
-- metrics markers
-- lightweight finalization
-
-```typescript
-new Elysia().use(
-  gracefulShutdown({
-    finally: async ({ signal, state }) => {
-      console.log('Shutdown finished');
-      console.log('Shutdown state: ', state);
-      console.log('Shutdown Signal: ', signal);
-    },
-  }),
-);
-```
+- Bun 1.4.0 or newer is required; unsupported runtimes fail immediately.
+- New connections are stopped immediately, so clients should handle connection
+  errors instead of relying on a 503 response.
+- `drainTimeout` expiry now forces termination and skips `onShutdown`. It no
+  longer proceeds with resource cleanup while requests remain active.
+- Omitted `drainTimeout` uses the configured `timeout`, rather than always
+  waiting 30 seconds.
+- `runShutdown('manual')` now shuts down the server as well as running hooks.
+- A manual shutdown now reports hook errors through `onError` and
+  `store.outcome`. Update callers that previously caught a rejected
+  `runShutdown()` promise to check the outcome after awaiting it.
+- `timeout` bounds finalization too. Use `outcome` for the result and
+  `abortSignal` to cancel work that could otherwise outlive shutdown.
